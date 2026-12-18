@@ -1,0 +1,93 @@
+# Runs the private app's refresh (run_cycle.py) on a GitHub runner of THIS public repo, so the minutes are free.
+# The app code is checked out from the private repo with a read-only token and never committed here.
+#
+# Logs of a public repo are public: the job prints ONE line (status / reason / seconds) and nothing else.
+# No artifacts, no pull_request trigger (forks never see the secrets), GITHUB_TOKEN has no permissions.
+name: refresh
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Skip the cooldown"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "41 */2 * * *" # backup only; the real clock is cron-job.org (workflow_dispatch every 15 min)
+
+permissions: {}
+
+concurrency:
+  group: refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    # Only in the owner's repo: a fork (scheduled runs or a manual run) does nothing.
+    if: github.repository_owner == vars.OWNER
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the app (private)
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ vars.APP_REPO }}
+          ref: ${{ vars.APP_REF || 'main' }}
+          token: ${{ secrets.APP_REPO_TOKEN }}
+          path: app
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: app/requirements-cron.txt
+
+      - name: Install
+        run: pip install -q --disable-pip-version-check -r app/requirements-cron.txt > /dev/null 2>&1
+
+      - name: Refresh
+        working-directory: app
+        env:
+          FORCE: ${{ inputs.force && '--force' || '' }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          LLM_FALLBACK_MODEL: ${{ vars.LLM_FALLBACK_MODEL }}
+          NVIDIA_MODELS: ${{ vars.NVIDIA_MODELS }}
+          DEEPSEEK_MODEL: ${{ vars.DEEPSEEK_MODEL }}
+          LLM_MAX_CALLS_PER_DAY: ${{ vars.LLM_MAX_CALLS_PER_DAY }}
+          DEEPSEEK_MAX_CALLS_PER_DAY: ${{ vars.DEEPSEEK_MAX_CALLS_PER_DAY }}
+          POLYMARKET_MAX_MARKETS: ${{ vars.POLYMARKET_MAX_MARKETS }}
+          KALSHI_MAX_MARKETS: ${{ vars.KALSHI_MAX_MARKETS }}
+          OPENROUTER_REFERER: ${{ vars.OPENROUTER_REFERER }}
+          OPENROUTER_TITLE: ${{ vars.OPENROUTER_TITLE }}
+          # below the 15-min dispatch, so a dispatch that arrives a little early is not skipped by the cooldown
+          CYCLE_MIN_INTERVAL_SECONDS: "600"
+          SELF_REFRESH: "false"
+          REFRESH_RUNNER: github
+        run: |
+          log="$RUNNER_TEMP/run.log"
+          set +e
+          python run_cycle.py $FORCE > "$log" 2>&1
+          code=$?
+          set -e
+          python3 - "$log" <<'PY'
+          import json, sys
+          result = {}
+          for line in open(sys.argv[1], errors="replace"):
+              line = line.strip()
+              if line.startswith("{"):
+                  try:
+                      result = json.loads(line)
+                  except ValueError:
+                      pass
+          print("status=%s reason=%s seconds=%s" % (
+              result.get("status", "unknown"), result.get("reason", "-"), result.get("seconds", "-")))
+          PY
+          rm -f "$log"
+          exit $code
